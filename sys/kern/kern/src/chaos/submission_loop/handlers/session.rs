@@ -151,6 +151,7 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
         warn!(%error, "native inference containment is unconfirmed during shutdown");
         return false;
     }
+    sess.services.model_client.wait_for_active_invocations().await;
     if let Err(error) = sess.services.mcp_refresh.shutdown().await {
         warn!(%error, "failed to stop MCP refresh actor during session shutdown");
     }

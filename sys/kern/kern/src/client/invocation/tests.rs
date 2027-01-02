@@ -11,6 +11,9 @@ struct Sink {
     reject_receipt: AtomicBool,
     starts: Mutex<Vec<InvocationStart>>,
     receipts: Mutex<Vec<(uuid::Uuid, InvocationReceipt)>>,
+    begin_entered: Notify,
+    begin_release: Notify,
+    block_begin: AtomicBool,
     receipt_entered: Notify,
     receipt_release: Notify,
     block_receipt: AtomicBool,
@@ -22,6 +25,10 @@ impl ProviderInvocationSink for Sink {
     ) -> BoxFuture<'_, std::result::Result<bool, InvocationAccountingError>> {
         Box::pin(async move {
             self.starts.lock().unwrap().push(start);
+            self.begin_entered.notify_one();
+            if self.block_begin.load(Ordering::SeqCst) {
+                self.begin_release.notified().await;
+            }
             Ok(!self.reject_begin.load(Ordering::SeqCst))
         })
     }
@@ -692,4 +699,375 @@ async fn authority_lookup_is_not_an_untracked_gap_before_pending_boot_registrati
     drop(active);
     assert!(spawn.await.unwrap().is_err());
     assert!(manager.process_tree_is_quiescent(root).await.unwrap());
+}
+
+#[tokio::test]
+async fn aborted_stream_drains_buffered_completion_usage_before_closing_unknown() {
+    let usage = chaos_ipc::protocol::TokenUsage {
+        input_tokens: 19,
+        output_tokens: 7,
+        total_tokens: 26,
+        ..Default::default()
+    };
+    for _ in 0..64 {
+        let sink = Arc::new(Sink::default());
+        let id = uuid::Uuid::new_v4();
+        let (tx, rx_event) = tokio::sync::mpsc::channel(8);
+        tx.send(Ok(ResponseEvent::Created)).await.unwrap();
+        tx.send(Ok(ResponseEvent::ServerModel("served-v1".into())))
+            .await
+            .unwrap();
+        tx.send(response(Some(usage.clone()))).await.unwrap();
+        let stream = account_response_stream(ResponseStream { rx_event }, sink.clone(), id);
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while sink.receipts.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let receipts = sink.receipts.lock().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].0, id);
+        assert!(receipts[0].1.completed);
+        assert_eq!(
+            receipts[0].1.response_id.as_deref(),
+            Some("provider-receipt")
+        );
+        assert_eq!(receipts[0].1.server_model.as_deref(), Some("served-v1"));
+        assert_eq!(receipts[0].1.usage.as_ref().unwrap().total_tokens, 26);
+    }
+
+    // Also cover cancellation while account_response_stream is parked inside
+    // tx_event.send(...) with ServerModel + Completed buffered behind it.
+    let sink = Arc::new(Sink::default());
+    let id = uuid::Uuid::new_v4();
+    let (tx, rx_event) = tokio::sync::mpsc::channel(128);
+    for _ in 0..65 {
+        tx.send(Ok(ResponseEvent::Created)).await.unwrap();
+    }
+    tx.send(Ok(ResponseEvent::ServerModel("served-v2".into())))
+        .await
+        .unwrap();
+    tx.send(response(Some(usage.clone()))).await.unwrap();
+    let stream = account_response_stream(ResponseStream { rx_event }, sink.clone(), id);
+    tokio::task::yield_now().await;
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while sink.receipts.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipts = sink.receipts.lock().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(receipts[0].1.completed);
+    assert_eq!(receipts[0].1.server_model.as_deref(), Some("served-v2"));
+    assert_eq!(receipts[0].1.usage.as_ref().unwrap().total_tokens, 26);
+    drop(receipts);
+
+    // A buffered stream error before a trailing completion must still settle unknown.
+    let sink = Arc::new(Sink::default());
+    let (tx, rx_event) = tokio::sync::mpsc::channel(4);
+    tx.send(Err(ChaosErr::TurnAborted)).await.unwrap();
+    tx.send(response(Some(usage))).await.unwrap();
+    let stream = account_response_stream(
+        ResponseStream { rx_event },
+        sink.clone(),
+        uuid::Uuid::new_v4(),
+    );
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while sink.receipts.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sink.receipts.lock().unwrap()[0].1,
+        InvocationReceipt::unknown()
+    );
+}
+
+#[tokio::test]
+async fn active_invocation_fences_quiescence_and_shutdown_from_begin_through_receipt_commit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut session, context) = crate::chaos::make_session_and_context().await;
+    let context = Arc::new(context);
+    let root = session.conversation_id;
+    let manager = crate::ProcessTable::with_models_provider_and_home_for_tests(
+        crate::ChaosAuth::from_api_key("unused"),
+        context.config.model_provider.clone(),
+        context.config.chaos_home.clone(),
+    );
+    let sink = Arc::new(Sink::default());
+    sink.block_begin.store(true, Ordering::SeqCst);
+    sink.block_receipt.store(true, Ordering::SeqCst);
+    session
+        .services
+        .model_client
+        .set_invocation_sink(sink.clone())
+        .unwrap();
+    let (_, status) = tokio::sync::watch::channel(crate::minions::AgentStatus::Completed(None));
+    let process = manager
+        .insert_session_for_tests(session, &context, status)
+        .await;
+    let root_client = process.chaos.session.services.model_client.clone();
+    let epoch = root_client
+        .state
+        .admission_epoch
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert!(manager.process_tree_is_quiescent(root).await.unwrap());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = crate::model_provider_info::create_oss_provider_with_base_url(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        crate::model_provider_info::WireApi::Responses,
+    );
+    provider.request_max_retries = Some(0);
+    let rebound = root_client
+        .for_provider("rebound-provider", &provider)
+        .unwrap();
+
+    // 1. Guard is acquired before sink.begin (including on rebound provider clients)
+    //    and released cleanly when sink.begin rejects dispatch.
+    sink.reject_begin.store(true, Ordering::SeqCst);
+    let epoch_before = epoch.snapshot().unwrap();
+    let rejected_client = rebound.clone();
+    let turn = Arc::clone(&context);
+    let rejected = tokio::spawn(async move {
+        let mut client_session = rejected_client.new_session();
+        client_session
+            .stream_accounted(
+                &uuid::Uuid::new_v4().to_string(),
+                InvocationPurpose::Sampling,
+                &Prompt::default(),
+                &turn.model_info,
+                &turn.session_telemetry,
+                None,
+                ReasoningSummary::None,
+                None,
+                None,
+            )
+            .await
+    });
+    sink.begin_entered.notified().await;
+    assert!(root_client.has_active_invocations());
+    assert!(epoch.snapshot().unwrap() > epoch_before);
+    assert!(!manager.process_tree_is_quiescent(root).await.unwrap());
+    sink.begin_release.notify_one();
+    assert!(rejected.await.unwrap().is_err());
+    assert!(!root_client.has_active_invocations());
+    assert!(manager.process_tree_is_quiescent(root).await.unwrap());
+
+    // 2. Failed provider open keeps the guard held across its unknown receipt commit.
+    sink.reject_begin.store(false, Ordering::SeqCst);
+    sink.block_begin.store(false, Ordering::SeqCst);
+    let failed_client = rebound.clone();
+    let turn = Arc::clone(&context);
+    let failed_open = tokio::spawn(async move {
+        let mut client_session = failed_client.new_session();
+        client_session
+            .stream_accounted(
+                &uuid::Uuid::new_v4().to_string(),
+                InvocationPurpose::Sampling,
+                &Prompt::default(),
+                &turn.model_info,
+                &turn.session_telemetry,
+                None,
+                ReasoningSummary::None,
+                None,
+                None,
+            )
+            .await
+    });
+    let (mut err_socket, _) = listener.accept().await.unwrap();
+    let mut err_req = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while !err_req.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = err_socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
+        err_req.extend_from_slice(&chunk[..n]);
+    }
+    err_socket
+        .write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 12\r\nconnection: close\r\n\r\nnot accepted",
+        )
+        .await
+        .unwrap();
+    err_socket.shutdown().await.unwrap();
+    sink.receipt_entered.notified().await;
+    assert!(root_client.has_active_invocations());
+    assert!(!manager.process_tree_is_quiescent(root).await.unwrap());
+    sink.receipt_release.notify_one();
+    assert!(failed_open.await.unwrap().is_err());
+    drop(err_socket);
+    assert!(!root_client.has_active_invocations());
+    assert!(manager.process_tree_is_quiescent(root).await.unwrap());
+    assert_eq!(
+        sink.receipts.lock().unwrap()[0].1,
+        InvocationReceipt::unknown()
+    );
+
+    // 3. Accepted begin fences quiescence while opening the provider connection
+    //    and while committing the receipt after the caller drops ResponseStream.
+    sink.block_begin.store(true, Ordering::SeqCst);
+    let turn = Arc::clone(&context);
+    let opening = tokio::spawn(async move {
+        let mut client_session = rebound.new_session();
+        client_session
+            .stream_accounted(
+                &uuid::Uuid::new_v4().to_string(),
+                InvocationPurpose::Sampling,
+                &Prompt::default(),
+                &turn.model_info,
+                &turn.session_telemetry,
+                None,
+                ReasoningSummary::None,
+                None,
+                None,
+            )
+            .await
+    });
+    sink.begin_entered.notified().await;
+    assert!(!manager.process_tree_is_quiescent(root).await.unwrap());
+    sink.block_begin.store(false, Ordering::SeqCst);
+    sink.begin_release.notify_one();
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut req_buf = Vec::new();
+    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
+        req_buf.extend_from_slice(&chunk[..n]);
+    }
+    assert!(!manager.process_tree_is_quiescent(root).await.unwrap());
+
+    let body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"total_tokens\":16}}}\n\n",
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    socket.write_all(reply.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+
+    let stream = opening.await.unwrap().unwrap();
+    sink.receipt_entered.notified().await;
+    drop(stream);
+    assert!(root_client.has_active_invocations());
+    assert!(!manager.process_tree_is_quiescent(root).await.unwrap());
+
+    let epoch_during_receipt = epoch.snapshot().unwrap();
+    sink.block_receipt.store(false, Ordering::SeqCst);
+    sink.receipt_release.notify_one();
+    root_client.wait_for_active_invocations().await;
+    drop(socket);
+    assert!(epoch.snapshot().unwrap() > epoch_during_receipt);
+    assert!(manager.process_tree_is_quiescent(root).await.unwrap());
+    assert_eq!(
+        sink.receipts.lock().unwrap()[1]
+            .1
+            .usage
+            .as_ref()
+            .unwrap()
+            .total_tokens,
+        16
+    );
+
+    // 4. Terminal Completed and Err events keep the guard across sink.complete,
+    //    release it before waking the stream consumer,
+    //    and process shutdown waits for any in-flight receipt commit to finish.
+    let shutdown_sink = Arc::new(Sink::default());
+    let started = crate::chaos::Chaos::spawn(crate::chaos::ChaosSpawnArgs {
+        config: context.config.as_ref().clone(),
+        auth_manager: process.chaos.session.services.auth_manager.clone(),
+        models_manager: process.chaos.session.services.models_manager.clone(),
+        file_watcher: process.chaos.session.services.file_watcher.clone(),
+        conversation_history: chaos_ipc::protocol::InitialHistory::New.into(),
+        session_source: chaos_ipc::protocol::SessionSource::Exec,
+        agent_control: process.chaos.session.services.agent_control.clone(),
+        dynamic_tools: vec![],
+        persist_extended_history: false,
+        metrics_service_name: None,
+        inherited_shell_environment: None,
+        parent_trace: None,
+        invocation_parent: None,
+        submission_activation: None,
+    })
+    .await
+    .unwrap();
+    let live = started.chaos;
+    let live_client = live.session.services.model_client.clone();
+    live_client
+        .set_invocation_sink(shutdown_sink.clone())
+        .unwrap();
+
+    let (tx, rx_event) = tokio::sync::mpsc::channel(4);
+    tx.send(response(None)).await.unwrap();
+    let guard = live_client.begin_active_invocation().unwrap();
+    let mut live_stream = account_response_stream_with_guard(
+        ResponseStream { rx_event },
+        shutdown_sink.clone(),
+        uuid::Uuid::new_v4(),
+        Some(guard),
+    );
+    assert!(matches!(
+        live_stream.next().await,
+        Some(Ok(ResponseEvent::Completed { .. }))
+    ));
+    assert!(!live_client.has_active_invocations());
+
+    shutdown_sink.block_receipt.store(true, Ordering::SeqCst);
+    let (tx_err, rx_err) = tokio::sync::mpsc::channel(4);
+    tx_err.send(Err(ChaosErr::TurnAborted)).await.unwrap();
+    let guard = live_client.begin_active_invocation().unwrap();
+    let mut err_stream = account_response_stream_with_guard(
+        ResponseStream { rx_event: rx_err },
+        shutdown_sink.clone(),
+        uuid::Uuid::new_v4(),
+        Some(guard),
+    );
+    shutdown_sink.receipt_entered.notified().await;
+    assert!(live_client.has_active_invocations());
+    shutdown_sink.block_receipt.store(false, Ordering::SeqCst);
+    shutdown_sink.receipt_release.notify_one();
+    assert!(matches!(
+        err_stream.next().await,
+        Some(Err(ChaosErr::TurnAborted))
+    ));
+    assert!(!live_client.has_active_invocations());
+
+    shutdown_sink.block_receipt.store(true, Ordering::SeqCst);
+    let (_tx_hang, rx_hang) = tokio::sync::mpsc::channel(4);
+    let guard = live_client.begin_active_invocation().unwrap();
+    let cancelled_stream = account_response_stream_with_guard(
+        ResponseStream { rx_event: rx_hang },
+        shutdown_sink.clone(),
+        uuid::Uuid::new_v4(),
+        Some(guard),
+    );
+    drop(cancelled_stream);
+    shutdown_sink.receipt_entered.notified().await;
+
+    let mut shutting_down = tokio::spawn(async move { live.shutdown_and_wait().await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(40), &mut shutting_down)
+            .await
+            .is_err(),
+        "shutdown must not finish while an invocation receipt commit is in flight"
+    );
+    shutdown_sink.block_receipt.store(false, Ordering::SeqCst);
+    shutdown_sink.receipt_release.notify_one();
+    shutting_down.await.unwrap().unwrap();
+    assert!(!live_client.has_active_invocations());
 }

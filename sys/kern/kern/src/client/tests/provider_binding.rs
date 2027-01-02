@@ -30,6 +30,14 @@ fn provider_rebinding_isolates_transports_and_shares_only_session_accounting() {
         &second.state.pending_submissions
     ));
     assert!(Arc::ptr_eq(
+        &root.state.active_invocations,
+        &second.state.active_invocations
+    ));
+    assert!(Arc::ptr_eq(
+        &root.state.active_invocations_idle,
+        &second.state.active_invocations_idle
+    ));
+    assert!(Arc::ptr_eq(
         &root.state.admission_epoch,
         &second.state.admission_epoch
     ));

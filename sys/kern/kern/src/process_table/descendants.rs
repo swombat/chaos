@@ -188,19 +188,11 @@ impl ProcessTable {
             return Err(ChaosErr::ProcessNotFound(root));
         }
         let idle = tree.iter().all(|(_, process)| {
+            let model_client = &process.chaos.session.services.model_client;
             process.subscribe_activity().borrow().is_quiescent()
-                && !process
-                    .chaos
-                    .session
-                    .services
-                    .model_client
-                    .has_pending_submissions()
-                && !process
-                    .chaos
-                    .session
-                    .services
-                    .model_client
-                    .clamp_is_pending()
+                && !model_client.has_pending_submissions()
+                && !model_client.has_active_invocations()
+                && !model_client.clamp_is_pending()
         });
         Ok(idle
             && !self.tree_has_pending_admissions(root, &tree)?

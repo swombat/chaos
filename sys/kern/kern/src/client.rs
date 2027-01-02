@@ -82,6 +82,8 @@ pub(super) const RESPONSES_ENDPOINT: &str = "/responses";
 #[derive(Debug)]
 pub(super) struct ModelClientState {
     pub(super) pending_submissions: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) active_invocations: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) active_invocations_idle: Arc<tokio::sync::Notify>,
     pub(super) admission_epoch: Arc<StdMutex<Option<Arc<crate::invocation::AdmissionEpoch>>>>,
     pub(super) invocation_sink:
         Arc<StdMutex<Option<Arc<dyn crate::invocation::ProviderInvocationSink>>>>,

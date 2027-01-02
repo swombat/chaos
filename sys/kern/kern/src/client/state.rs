@@ -71,6 +71,8 @@ impl ModelClient {
             provider_clients: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             state: Arc::new(ModelClientState {
                 pending_submissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                active_invocations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                active_invocations_idle: Arc::new(tokio::sync::Notify::new()),
                 admission_epoch: Arc::new(std::sync::Mutex::new(None)),
                 invocation_sink: Arc::new(std::sync::Mutex::new(None)),
                 auth_manager,
@@ -152,6 +154,8 @@ impl ModelClient {
         let state = Arc::get_mut(&mut client.state)
             .ok_or_else(|| ChaosErr::Fatal("new provider client is already shared".into()))?;
         state.pending_submissions = self.state.pending_submissions.clone();
+        state.active_invocations = self.state.active_invocations.clone();
+        state.active_invocations_idle = self.state.active_invocations_idle.clone();
         state.admission_epoch = self.state.admission_epoch.clone();
         state.invocation_sink = self.state.invocation_sink.clone();
         *state

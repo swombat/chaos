@@ -596,6 +596,14 @@ async fn real_daemon_steering_receipts_webhook_and_sigkill_recovery() -> Result<
     .await
     .context("interrupted tool process survived native cleanup")??;
     std::fs::remove_file(&tool.0)?;
+    let interrupted_accounting = daemon
+        .api("GET", &format!("{interrupt_path}/accounting"), None, false)
+        .await?;
+    ensure!(
+        interrupted_accounting["accounting"]["summary"]["known_usage"]["total_tokens"] == 5
+            && interrupted_accounting["accounting"]["summary"]["unknown_invocations"] == 0,
+        "interrupted turn lost its completed invocation receipt: {interrupted_accounting}"
+    );
     let crash_turn = "00000000-0000-4000-8000-000000000003";
     let crash_path = format!("{session_path}/turns/{crash_turn}");
     daemon.wait_status(&session_path, "session", "idle").await?;

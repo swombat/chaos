@@ -32,6 +32,13 @@ impl Drop for PendingSubmission {
     }
 }
 
+pub(crate) struct ActiveInvocation(ModelClient);
+impl Drop for ActiveInvocation {
+    fn drop(&mut self) {
+        self.0.release_active_invocation();
+    }
+}
+
 impl ModelClient {
     pub(crate) fn bind_admission_epoch(
         &self,
@@ -120,6 +127,56 @@ impl ModelClient {
         self.state
             .pending_submissions
             .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn begin_active_invocation(&self) -> Result<ActiveInvocation> {
+        let _mutation = self.advance_admission_epoch()?;
+        self.state
+            .active_invocations
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |count| count.checked_add(1),
+            )
+            .map_err(|_| unavailable())?;
+        Ok(ActiveInvocation(self.clone()))
+    }
+
+    fn release_active_invocation(&self) {
+        let Ok(_mutation) = self.advance_admission_epoch() else {
+            return;
+        };
+        if self
+            .state
+            .active_invocations
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |count| Some(count.saturating_sub(1)),
+            )
+            .is_ok_and(|previous| previous <= 1)
+        {
+            self.state.active_invocations_idle.notify_waiters();
+        }
+    }
+
+    pub(crate) fn has_active_invocations(&self) -> bool {
+        self.state
+            .active_invocations
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+    }
+
+    pub(crate) async fn wait_for_active_invocations(&self) {
+        loop {
+            let idle = self.state.active_invocations_idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if !self.has_active_invocations() {
+                return;
+            }
+            idle.await;
+        }
     }
 
     pub(crate) fn invocation_parent(
@@ -238,6 +295,7 @@ impl ModelClientSession {
             purpose,
         };
         let id = start.invocation_id;
+        let guard = self.client.begin_active_invocation()?;
         if !sink.begin(start).await.map_err(|_| unavailable())? {
             return Err(unavailable());
         }
@@ -247,32 +305,85 @@ impl ModelClientSession {
             .stream_unmetered(prompt, model, telemetry, effort, summary, tier, metadata)
             .await;
         match stream {
-            Ok(stream) => Ok(account_response_stream(stream, sink, id)),
+            Ok(stream) => Ok(account_response_stream_with_guard(
+                stream,
+                sink,
+                id,
+                Some(guard),
+            )),
             Err(error) => {
-                sink.complete(id, InvocationReceipt::unknown())
-                    .await
-                    .map_err(|_| unavailable())?;
+                let complete = sink.complete(id, InvocationReceipt::unknown()).await;
+                drop(guard);
+                complete.map_err(|_| unavailable())?;
                 Err(error)
             }
         }
     }
 }
 
+fn completed_receipt(
+    response_id: String,
+    server_model: Option<String>,
+    token_usage: Option<&chaos_ipc::protocol::TokenUsage>,
+) -> InvocationReceipt {
+    InvocationReceipt {
+        completed: true,
+        response_id: (!response_id.is_empty()).then_some(response_id),
+        server_model,
+        usage: token_usage.map(InvocationTokenUsage::from),
+    }
+}
+
+fn buffered_receipt(
+    rx_event: &mut tokio::sync::mpsc::Receiver<Result<ResponseEvent>>,
+    mut server_model: Option<String>,
+) -> InvocationReceipt {
+    while let Ok(event) = rx_event.try_recv() {
+        match event {
+            Ok(ResponseEvent::ServerModel(model)) if !model.is_empty() => {
+                server_model = Some(model);
+            }
+            Ok(ResponseEvent::Completed {
+                response_id,
+                token_usage,
+            }) => {
+                return completed_receipt(response_id, server_model, token_usage.as_ref());
+            }
+            Err(_) => return InvocationReceipt::unknown(),
+            Ok(_) => {}
+        }
+    }
+    InvocationReceipt::unknown()
+}
+
+#[cfg(test)]
 pub(super) fn account_response_stream(
+    stream: ResponseStream,
+    sink: Arc<dyn ProviderInvocationSink>,
+    id: uuid::Uuid,
+) -> ResponseStream {
+    account_response_stream_with_guard(stream, sink, id, None)
+}
+
+fn account_response_stream_with_guard(
     mut stream: ResponseStream,
     sink: Arc<dyn ProviderInvocationSink>,
     id: uuid::Uuid,
+    guard: Option<ActiveInvocation>,
 ) -> ResponseStream {
     let (tx_event, rx_event) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         let mut server_model = None;
         loop {
             let event = tokio::select! {
+                biased;
                 _ = tx_event.closed() => None,
                 event = stream.next() => event,
             };
             let Some(event) = event else {
-                let _ = sink.complete(id, InvocationReceipt::unknown()).await;
+                let receipt = buffered_receipt(&mut stream.rx_event, server_model);
+                let _ = sink.complete(id, receipt).await;
+                drop(guard);
                 return;
             };
             match &event {
@@ -283,18 +394,15 @@ pub(super) fn account_response_stream(
                     response_id,
                     token_usage,
                 }) => {
-                    let receipt = InvocationReceipt {
-                        completed: true,
-                        response_id: (!response_id.is_empty()).then(|| response_id.clone()),
-                        server_model,
-                        usage: token_usage.as_ref().map(InvocationTokenUsage::from),
-                    };
+                    let receipt =
+                        completed_receipt(response_id.clone(), server_model, token_usage.as_ref());
                     // Forward completion only AFTER its immutable receipt commits.
                     let event = if sink.complete(id, receipt).await.is_ok() {
                         event
                     } else {
                         Err(unavailable())
                     };
+                    drop(guard);
                     let _ = tx_event.send(event).await;
                     return;
                 }
@@ -308,13 +416,16 @@ pub(super) fn account_response_stream(
                     } else {
                         Err(unavailable())
                     };
+                    drop(guard);
                     let _ = tx_event.send(event).await;
                     return;
                 }
                 _ => {}
             }
             if tx_event.send(event).await.is_err() {
-                let _ = sink.complete(id, InvocationReceipt::unknown()).await;
+                let receipt = buffered_receipt(&mut stream.rx_event, server_model);
+                let _ = sink.complete(id, receipt).await;
+                drop(guard);
                 return;
             }
         }
